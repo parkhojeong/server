@@ -22,7 +22,7 @@
    @return error code
    @retval 0 on success
 */
-int innodb_backup_start(THD *thd, backup::target_dir_t target) noexcept;
+int innodb_backup_start(THD *thd, Backup_target target) noexcept;
 
 /**
    Process a file that was collected in backup_start().
@@ -48,7 +48,7 @@ int innodb_backup_end(THD *thd, bool abort) noexcept;
    @return error code
    @retval 0 on success
 */
-int innodb_backup_finalize(THD *thd, backup::target_dir_t target) noexcept;
+int innodb_backup_finalize(THD *thd, Backup_target target) noexcept;
 
 /**
    Complete the first checkpoint in a new archive log file.

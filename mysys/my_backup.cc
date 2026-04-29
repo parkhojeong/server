@@ -11,6 +11,29 @@
 # include <sys/mman.h>
 #endif
 
+#ifndef _WIN32
+/** Copy a file in its entirety.
+@param src  source file descriptor
+@param dst  target to append src to
+@return error code (negative)
+@retval 0   on success */
+int my_copy_file_fd(int src, int dst)
+{
+  return backup::copy_file(src, dst);
+}
+
+/** Copy a file given a known length to be copied.
+@param src  source file descriptor
+@param dst  target to append src to
+@param size amount of data to be copied
+@return error code (negative)
+@retval 0   on success */
+int my_copy_file_length_fd(int src, int dst, off_t size)
+{
+  return backup::copy_file(src, dst, size);
+}
+
+#endif
 namespace
 {
 #if !(defined __APPLE__ || defined _WIN32)
@@ -44,7 +67,7 @@ copy_step(int in_fd, int out_fd, size_t count, off_t *offset) noexcept
   return copy_file_range(in_fd, offset, out_fd, nullptr, count, 0);
 }
 #  define cfr(src,dst,size) copy<copy_step>(src, dst, size)
-# endif
+# endif // defined __linux__ || defined __FreeBSD__
 # ifdef __linux__
 /* Copy a file to a stream or to a regular file. */
 static inline ssize_t
@@ -62,10 +85,10 @@ send_step(int in_fd, int out_fd, size_t count, off_t *offset) noexcept
 @retval 1  if a memory mapping failed */
 static ssize_t mmap_copy(int in_fd, int out_fd, off_t count)
 {
-#if SIZEOF_SIZE_T < 8
+#  if SIZEOF_SIZE_T < 8
   if (count != ssize_t(count))
     return 1;
-#endif
+#  endif // SIZEOF_SIZE_T < 8
   void *p= mmap(nullptr, count, PROT_READ, MAP_SHARED, in_fd, 0);
   if (p == MAP_FAILED)
     return 1;
@@ -121,56 +144,46 @@ static ssize_t pread_write(int in_fd, int out_fd, off_t count) noexcept
   aligned_free(b);
   return ret;
 }
-# endif
-#endif
+# endif //  __linux__
+#endif // !(defined __APPLE__ || defined _WIN32)
 }
 
 namespace backup
 {
 
 #ifndef _WIN32
-/** Copy a file.
-@param src  source file descriptor
-@param dst  target to append src to
-@return error code (negative)
-@retval 0   on success */
+
 int copy_file(int src, int dst) noexcept
 {
-#ifdef __APPLE__
+# ifdef __APPLE__
   return fcopyfile(src, dst, nullptr, COPYFILE_ALL | COPYFILE_CLONE);
-#else
+# else
   return copy_file(src, dst, lseek(src, 0, SEEK_END));
-#endif
+# endif // __APPLE__
 }
 
-/** Copy a file.
-@param src  source file descriptor
-@param dst  target to append src to
-@param size amount of data to be copied
-@return error code (negative)
-@retval 0   on success */
 int copy_file(int src, int dst, off_t size) noexcept
 {
-#ifdef __APPLE__
+# ifdef __APPLE__
   return fcopyfile(src, dst, nullptr, COPYFILE_ALL | COPYFILE_CLONE);
-#else
+# else
   ssize_t ret;
-# ifdef cfr
+#  ifdef cfr
   if (!(ret= cfr(src, dst, size)))
     return int(ret);
-#  ifdef __linux__
+#   ifdef __linux__
   if (errno == EOPNOTSUPP)
-#  endif
-# endif
-# ifdef __linux__ // starting with Linux 2.6.33, we can rely on sendfile(2)
+#   endif // __linux__
+#  endif // cfr
+#  ifdef __linux__ // starting with Linux 2.6.33, we can rely on sendfile(2)
     ret= copy<send_step>(src, dst, size);
-# else
+#  else
   if ((ret= mmap_copy(src, dst, size)) == 1)
     ret= pread_write(src, dst, size);
-# endif
+#  endif // __linux__
   DBUG_ASSERT(ret <= 0);
   return int(ret);
-#endif
+# endif // __APPLE__
 }
-#endif
+#endif // _WIN32
 }

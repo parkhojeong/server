@@ -27,7 +27,7 @@ static my_bool backup_start(THD *thd, plugin_ref plugin, void *dst) noexcept
 {
   handlerton *hton= plugin_hton(plugin);
   if (hton->backup_start)
-    return hton->backup_start(thd, to_target_dir(dst));
+    return hton->backup_start(thd, to_target(dst));
   return false;
 }
 
@@ -54,7 +54,7 @@ static my_bool backup_finalize(THD *thd, plugin_ref plugin, void *dst) noexcept
 {
   handlerton *hton= plugin_hton(plugin);
   if (hton->backup_finalize)
-    return hton->backup_finalize(thd, to_target_dir(dst));
+    return hton->backup_finalize(thd, to_target(dst));
   return 0;
 }
 

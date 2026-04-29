@@ -1906,7 +1906,7 @@ struct handlerton : public transaction_participant
      @return error code
      @retval 0 on success
   */
-  int (*backup_start)(THD *thd, backup::target_dir_t target);
+  int (*backup_start)(THD *thd, Backup_target target);
   /**
      Process a file that was collected in backup_start().
      @param thd   current session
@@ -1929,7 +1929,7 @@ struct handlerton : public transaction_participant
      @return error code
      @retval 0 on success
   */
-  int (*backup_finalize)(THD *thd, backup::target_dir_t target);
+  int (*backup_finalize)(THD *thd, Backup_target target);
 
   /**********************************************************************
    WSREP specific

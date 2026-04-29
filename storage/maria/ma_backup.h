@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <my_backup.h>
+
 /* BACKUP SERVER support for Aria engine. */
 
 /**
@@ -24,7 +26,7 @@
    @return error code
    @retval 0 on success
 */
-int aria_backup_start(THD *thd, IF_WIN(const char*,int) target) noexcept;
+int aria_backup_start(THD *thd, Backup_target target) noexcept;
 
 /**
    Process a file that was collected in backup_start().

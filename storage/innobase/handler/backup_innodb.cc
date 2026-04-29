@@ -51,7 +51,7 @@ class InnoDB_backup
   std::vector<lsn_t> logs;
 
   /** target directory name or handle */
-  target_dir_t target;
+  Target target;
 
   /** the checkpoint from which the backup starts */
   lsn_t checkpoint;
@@ -65,7 +65,7 @@ public:
      @return error code
      @retval 0 on success
   */
-  int init(THD *thd, target_dir_t target) noexcept
+  int init(THD *thd, Target target) noexcept
   {
     trx_t *trx= check_trx_exists(thd);
     if (trx->id || trx->state != TRX_STATE_NOT_STARTED)
@@ -269,7 +269,7 @@ public:
      @return error code
      @retval 0 on success
   */
-  int fini(THD *thd, target_dir_t target) noexcept
+  int fini(THD *thd, Target target) noexcept
   {
     int fail= 0;
     log_sys.latch.wr_lock();
@@ -650,7 +650,7 @@ void log_t::backup_stop(uint64_t old_size, THD *thd) noexcept
     resize_finish(thd);
 }
 
-int innodb_backup_start(THD *thd, target_dir_t target) noexcept
+int innodb_backup_start(THD *thd, Backup_target target) noexcept
 {
   return innodb_backup.init(thd, target);
 }
@@ -665,7 +665,7 @@ int innodb_backup_end(THD *thd, bool abort) noexcept
   return innodb_backup.end(thd, abort);
 }
 
-int innodb_backup_finalize(THD *thd, target_dir_t target) noexcept
+int innodb_backup_finalize(THD *thd, Backup_target target) noexcept
 {
   return innodb_backup.fini(thd, target);
 }

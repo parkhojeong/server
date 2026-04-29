@@ -76,10 +76,37 @@ namespace
   class Aria_backup
   {
   public:
-    explicit Aria_backup(THD *thd, IF_WIN(const char*,int) target) noexcept
-    : target_dir(target)
+    explicit Aria_backup(THD *thd, Target target) noexcept
+    : target(target)
+#ifndef _WIN32
+    , datadir_fd(open(maria_data_root, O_DIRECTORY))
     {
-       translog_disable_purge();
+      if (datadir_fd < 0)
+      {
+        my_error(ER_CANT_READ_DIR, MYF(0), maria_data_root, errno);
+        return;
+      }
+#else
+    {
+#endif // _WIN32
+      translog_disable_purge();
+    }
+
+    bool is_initialized() const noexcept
+    {
+#ifndef _WIN32
+      return datadir_fd >= 0;
+#else
+      return true;
+#endif // _WIN32
+    }
+
+    ~Aria_backup() noexcept
+    {
+#ifndef _WIN32
+      if (datadir_fd >= 0)
+        close(datadir_fd);
+#endif // _WIN32
     }
 
     int end(THD *thd, bool abort) noexcept
@@ -95,9 +122,12 @@ namespace
       return ret_val;
     }
   private:
-    const target_dir_t target_dir;
-    static const std::vector<std::string> data_exts;;
-    const std::string log_file_prefix {"aria_log."};
+    const Target target;
+#ifndef _WIN32
+    const int datadir_fd;
+#endif
+    static const std::vector<std::string> data_exts;
+    static const std::string log_file_prefix;
     using dir_name = std::string;
     using dir_contents = std::vector<std::string>;
     using database_dir = std::pair<dir_name, dir_contents>;
@@ -181,7 +211,7 @@ namespace
     int ensure_target_subdir(const char* name) noexcept
     {
 #ifdef _WIN32
-      std::string dir_path= std::string(target_dir) + "/" + name;
+      std::string dir_path= std::string(target) + "/" + name;
       if (!CreateDirectory(dir_path.c_str(), nullptr))
       {
         DWORD err = GetLastError();
@@ -192,7 +222,7 @@ namespace
         }
       }
 #else
-      if (mkdirat(target_dir, name, 0777) != 0)
+      if (mkdirat(target, name, 0777) != 0)
         return (errno != EEXIST);
 #endif
       return 0;
@@ -228,16 +258,15 @@ namespace
 
     int copy_file(const std::string &path) const noexcept
     {
-      std::string src_path= std::string(maria_data_root) + "/" + path;
 #ifndef _WIN32
       int ret_val = 0;
-      int src_fd = open(src_path.c_str(), O_RDONLY);
+      int src_fd = openat(datadir_fd, path.c_str(), O_RDONLY);
       if (src_fd < 0)
       {
-        my_error(ER_CANT_OPEN_FILE, MYF(0), src_path.c_str(), errno);
+        my_error(ER_CANT_OPEN_FILE, MYF(0), path.c_str(), errno);
         return 1;
       }
-      int tgt_fd = openat(target_dir, path.c_str(),
+      int tgt_fd = openat(target, path.c_str(),
                           O_CREAT | O_EXCL | O_WRONLY, 0777);
       if (tgt_fd < 0)
       {
@@ -255,7 +284,8 @@ namespace
       close(src_fd);
       return ret_val;
 #else
-      std::string dest_path= std::string(target_dir) + "/" + path;
+      std::string src_path= std::string(maria_data_root) + "/" + path;
+      std::string dest_path= std::string(target) + "/" + path;
       if(!CopyFileExA(src_path.c_str(), dest_path.c_str(), nullptr, nullptr, nullptr,
                       COPY_FILE_NO_BUFFERING))
       {
@@ -297,15 +327,16 @@ namespace
   };
 
   /* TODO: .frm failes are nto Aria-specific, they are copied here as a stop-gap */
-  const std::vector<std::string> Aria_backup::data_exts {".MAD"s, ".MAI", ".frm"s};
+  const std::vector<std::string> Aria_backup::data_exts {".MAD"s, ".MAI"s, ".frm"s};
+  const std::string Aria_backup::log_file_prefix {"aria_log."};
 
   std::unique_ptr<Aria_backup> aria_backup;
 }
 
-int aria_backup_start(THD *thd, target_dir_t target) noexcept
+int aria_backup_start(THD *thd, Backup_target target) noexcept
 {
   aria_backup= std::make_unique<Aria_backup>(thd, target);
-  return 0;
+  return !aria_backup->is_initialized();
 }
 
 int aria_backup_step(THD *thd) noexcept

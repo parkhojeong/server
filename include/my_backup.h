@@ -17,38 +17,64 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #pragma once
 
-#include <cstdint>
-
-namespace backup
-{
-
-using target_dir_t= IF_WIN(const char*,int);
-
-inline void* to_void_ptr(target_dir_t tgt) noexcept
-{
-  return IF_WIN(const_cast<char*>, reinterpret_cast<void*>)(tgt);
-}
-
-inline target_dir_t to_target_dir(void* ptr) noexcept
-{
-  return IF_WIN(static_cast<const char*>(ptr), 
-                int(reinterpret_cast<uintptr_t>(ptr)));
-}
+#include <stdint.h>
 
 #ifndef _WIN32
-/** Copy a file.
+#include <sys/types.h>
+#endif // _WIN32
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef IF_WIN(const char*,int) Backup_target;
+
+#ifndef _WIN32
+/** Copy a file in its entirety.
 @param src  source file descriptor
 @param dst  target to append src to
 @return error code (negative)
 @retval 0   on success */
-int copy_file(int src, int dst) noexcept;
+int my_copy_file_fd(int src, int dst);
 
-/** Copy the entire file.
+/** Copy a file given a known length to be copied.
 @param src  source file descriptor
 @param dst  target to append src to
 @param size amount of data to be copied
 @return error code (negative)
 @retval 0   on success */
-int copy_file(int src, int dst, off_t size) noexcept;
+int my_copy_file_length_fd(int src, int dst, off_t size);
+
 #endif // _WIN32
+
+#ifdef __cplusplus
 }
+namespace backup
+{
+
+using Target= Backup_target;
+
+inline void* to_void_ptr(const Target &tgt) noexcept
+{
+  return IF_WIN(const_cast<char*>, reinterpret_cast<void*>)(tgt);
+}
+
+inline Target to_target(void* ptr) noexcept
+{
+  return IF_WIN(static_cast<const char*>(ptr), 
+                int(reinterpret_cast<uintptr_t>(ptr)));
+}
+
+# ifndef _WIN32
+
+/* Same as my_copy_file_fd but for C++ code. */
+int copy_file(int src, int dst) noexcept;
+
+/* Same as for my_copy_file_length_fd but for C++ code. */
+int copy_file(int src, int dst, off_t size) noexcept;
+
+# endif // _WIN32
+}
+
+#endif // __cplusplus
