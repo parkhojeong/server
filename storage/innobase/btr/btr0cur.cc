@@ -1078,6 +1078,22 @@ static int btr_latch_prev(rw_lock_type_t rw_latch,
   return ret;
 }
 
+#ifdef BTR_CUR_HASH_ADAPT
+/** Increment successful adaptive hash index lookups */
+static inline void btr_ahi_inc_searches(trx_t *trx) noexcept
+{
+  if (ha_handler_stats *stats= trx->active_handler_stats)
+    stats->ahi_searches++;
+}
+
+/** Increment adaptive hash index misses (B-tree fallback) */
+static inline void btr_ahi_inc_searches_btree(trx_t *trx) noexcept
+{
+  if (ha_handler_stats *stats= trx->active_handler_stats)
+    stats->ahi_searches_btree++;
+}
+#endif /* BTR_CUR_HASH_ADAPT */
+
 dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
                                btr_latch_mode latch_mode, mtr_t *mtr)
 {
@@ -1146,11 +1162,17 @@ dberr_t btr_cur_t::search_leaf(const dtuple_t *tuple, page_cur_mode_t mode,
     ut_ad(up_match != uint16_t(~0U) || mode != PAGE_CUR_LE);
     ut_ad(low_match != uint16_t(~0U) || mode != PAGE_CUR_LE);
     ++btr_cur_n_sea;
+    if (mtr->trx)
+      btr_ahi_inc_searches(mtr->trx);
 
     return DB_SUCCESS;
   }
   else
+  {
     ++btr_cur_n_non_sea;
+    if (mtr->trx)
+      btr_ahi_inc_searches_btree(mtr->trx);
+  }
 # endif
 #endif
 
