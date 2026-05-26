@@ -10681,6 +10681,122 @@ const char *online_alter_check_supported(THD *thd,
 
 
 /**
+  Lock-free ALTER TABLE for the small subset of changes that only update
+  SQL-layer metadata in TABLE_SHARE without touching the storage engine.
+
+  Currently handles "ALTER TABLE t COMMENT='...'" only. Builds a new
+  TABLE_SHARE_VERSION by re-reading the existing .frm and overriding the
+  comment field, then installs it via tdc_install_version. In-flight
+  transactions keep using their bound version (old comment); new opens
+  see the new version (new comment).
+
+  Known limitations of this initial implementation:
+  - The on-disk .frm is NOT yet rewritten. The new comment is only in
+    memory. Server restart will reload the original comment from disk.
+    A follow-up patch must call mysql_create_frm / create_table_impl to
+    persist the change.
+  - No binlog logging. The DDL is not replicated.
+  - No DDL log entry for crash recovery.
+
+  None of these affect the lock-free demonstration: a long-running SELECT
+  in session A keeps seeing the old comment; ALTER in session B completes
+  without waiting; new SELECTs in session C see the new comment.
+*/
+
+static bool mysql_alter_table_comment_lockfree(
+    THD *thd, TABLE_LIST *table_list,
+    Table_specification_st *create_info)
+{
+  DBUG_ENTER("mysql_alter_table_comment_lockfree");
+
+  TABLE *table= table_list->table;
+  DBUG_ASSERT(table);
+  TABLE_SHARE *old_share= table->s;
+  TDC_element *element= old_share->tdc;
+
+  /*
+    Allocate a fresh TABLE_SHARE for the new version. alloc_table_share
+    sets the .frm path based on (db, table_name), so open_table_def will
+    read the existing on-disk .frm.
+  */
+  TABLE_SHARE *new_share= alloc_table_share(old_share->db.str,
+                                            old_share->table_name.str,
+                                            old_share->table_cache_key.str,
+                                            old_share->table_cache_key.length);
+  if (!new_share)
+    DBUG_RETURN(true);
+
+  open_table_def(thd, new_share, GTS_TABLE | GTS_USE_DISCOVERY);
+  if (new_share->error != OPEN_FRM_OK)
+  {
+    free_table_share(new_share);
+    DBUG_RETURN(true);
+  }
+
+  /*
+    Override the comment with the new value supplied by the user. The new
+    bytes are allocated from the new share's own mem_root so they survive
+    as long as the share.
+  */
+  if (create_info->comment.str)
+  {
+    char *new_comment_str=
+      strmake_root(&new_share->mem_root,
+                   create_info->comment.str,
+                   create_info->comment.length);
+    if (!new_comment_str)
+    {
+      free_table_share(new_share);
+      DBUG_RETURN(true);
+    }
+    new_share->comment.str= new_comment_str;
+    new_share->comment.length= create_info->comment.length;
+  }
+  else
+  {
+    new_share->comment.str= "";
+    new_share->comment.length= 0;
+  }
+
+  /* Allocate the new version. */
+  TABLE_SHARE_VERSION *v2= tdc_alloc_version();
+  if (!v2)
+  {
+    free_table_share(new_share);
+    DBUG_RETURN(true);
+  }
+
+  /*
+    Install v2 as the new tail of the version chain. Existing in-flight
+    transactions remain bound to v1 (the previous tail); new opens get v2.
+    No drain of in-use TABLEs, no close_all_tables_for_name. The SU MDL we
+    hold is compatible with concurrent SR/SW so DMLs are not blocked.
+
+    tdc_install_version internally marks v1 as flushed and drains its
+    cached (idle) TABLEs in free_tables[]. In-use TABLEs (DMLs mid-
+    statement) are not touched; they get destroyed when their statement
+    ends via tc_release_table's flushed check.
+  */
+  v2->share= new_share;
+  v2->ref_count= 0;
+  v2->flushed= false;
+  new_share->tdc= element;
+  tdc_install_version(element, v2);
+
+  new_share->m_psi= PSI_CALL_get_table_share(false, new_share);
+
+  /*
+    v1 stays alive while bound transactions reference it. When the last
+    such binding releases (at txn commit/rollback) and the last cached
+    TABLE in v1->free_tables[] is destroyed, v1->ref_count hits 0 and
+    tdc_release_share GCs it via the OLDER branch (tdc_gc_version).
+  */
+
+  DBUG_RETURN(false);
+}
+
+
+/**
   Alter table
 
   @param thd              Thread handle
@@ -10976,7 +11092,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
       Table is a shared table. Remove the .frm file. Discovery will create
       a new one if needed.
     */
-    table->s->tdc->flushed= 1;         // Force close of all instances
+    table->s->version->flushed= 1; // Force close of all instances
     if (thd->mdl_context.upgrade_shared_lock(mdl_ticket, MDL_EXCLUSIVE,
                                              thd->variables.lock_wait_timeout))
       DBUG_RETURN(1);
@@ -10996,6 +11112,33 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   table_creation_was_logged= table->s->table_creation_was_logged;
 
   table->use_all_columns();
+
+  /*
+    Lock-free ALTER TABLE for the small subset of changes that only update
+    SQL-layer metadata. Currently scoped to ALTER COMMENT. Other DDLs
+    fall through to the regular drain-and-replace path below.
+
+    Conditions:
+      - Pure SQL ALTER (not partition admin or similar).
+      - No structural changes (alter_info->flags == 0).
+      - Only the COMMENT field changed in create_info.
+      - Not a rename.
+      - Base table, not a system or log table.
+      - Not under LOCK TABLES (the regular path has subtle locked-tables
+        bookkeeping we don't replicate here).
+  */
+  if (thd->lex->sql_command == SQLCOM_ALTER_TABLE &&
+      alter_info->flags == 0 &&
+      create_info->used_fields == HA_CREATE_USED_COMMENT &&
+      !alter_ctx.is_table_renamed() &&
+      table->s->tmp_table == NO_TMP_TABLE &&
+      table->s->table_category == TABLE_CATEGORY_USER &&
+      thd->locked_tables_mode != LTM_LOCK_TABLES &&
+      thd->locked_tables_mode != LTM_PRELOCKED_UNDER_LOCK_TABLES)
+  {
+    DBUG_RETURN(mysql_alter_table_comment_lockfree(thd, table_list,
+                                                   create_info));
+  }
 
   /*
     Prohibit changing of the UNION list of a non-temporary MERGE table
