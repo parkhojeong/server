@@ -41,7 +41,9 @@
 
 
 #include "sql_parallel_workers.h"
+#include "sql_select.h"
 #include "debug_sync.h"
+#include "transaction.h"
 
 #ifdef HAVE_PSI_INTERFACE
 static PSI_thread_key key_thread_pwt;
@@ -55,9 +57,9 @@ static PSI_mutex_key key_mutex_pwt_LOCK_manager,
                      key_mutex_pwt_LOCK_worker;
 static PSI_mutex_info all_pwt_mutexes[]=
 {
-  { &key_mutex_pwt_LOCK_manager, "pwt_management::LOCK_pwt_manager", 0},
-  { &key_mutex_pwt_LOCK_thread,  "pwt_management::LOCK_pwt_thread",  0},
-  { &key_mutex_pwt_LOCK_worker,  "pwt_worker::LOCK_worker",          0},
+  { &key_mutex_pwt_LOCK_manager,     "pwt_management::LOCK_pwt_manager",  0},
+  { &key_mutex_pwt_LOCK_thread,      "pwt_management::LOCK_pwt_thread",   0},
+  { &key_mutex_pwt_LOCK_worker,      "pwt_worker::LOCK_worker",           0},
 };
 
 static PSI_cond_key key_COND_pwt_new_message, key_COND_pwt_worker;
@@ -166,6 +168,27 @@ public:
 };
 
 
+/*
+  Copy one field's value from one row buffer to another, propagating the null
+  state. field_conv() copies only the value bytes, so the null bit has to be
+  transferred separately -- otherwise a NULL source would leave the
+  destination non-null (showing stale data) and a non-null source would not
+  clear a null bit left over from a previous row. set_null/set_notnull are
+  safe no-ops when the field is declared NOT NULL.
+*/
+static inline void copy_field_with_null(Field *to, Field *from)
+{
+  if (from->is_null())
+    to->set_null();
+  else
+  {
+    to->set_notnull();
+    field_conv(to, from);
+  }
+}
+
+#define PARALLEL_WORKER_THREAD_DELAY_WORKER
+
 /**
   @brief
     Entry point for our worker threads, arg supplied by manager details what
@@ -175,11 +198,15 @@ public:
 static void *parallel_worker_thread_func(void *arg)
 {
   pwt_worker *worker= (pwt_worker*) arg;
+#ifdef PARALLEL_WORKER_THREAD_DELAY_WORKER
   struct timespec abs_timeout;
   PSI_stage_info old_stage;
+#endif
 
   PWT_error_handler error_handler;
+#ifdef PARALLEL_WORKER_THREAD_DELAY_WORKER
   abs_timeout.tv_nsec= 0;
+#endif
   /*
     Set current_thd and thread local storage (my_thread_var) for our new THD
     to ensure they have their own local objects/errors/warnings etc
@@ -193,6 +220,7 @@ static void *parallel_worker_thread_func(void *arg)
     START: in lieu of work, wait 1 seconds, push out an error or a warning,
     wait another 1 seconds then exit
   */
+#ifdef PARALLEL_WORKER_THREAD_DELAY_WORKER
   abs_timeout.tv_sec= time(0)+1;
   mysql_mutex_lock(&worker->LOCK_worker);
   worker->thd->ENTER_COND(&worker->COND_worker, &worker->LOCK_worker,
@@ -200,7 +228,14 @@ static void *parallel_worker_thread_func(void *arg)
   mysql_cond_timedwait(&worker->COND_worker, &worker->LOCK_worker,
                        &abs_timeout);
   worker->thd->EXIT_COND(&old_stage);
+#endif
 
+  DBUG_EXECUTE_IF("pwt_error_to_queue_oom",
+  {
+    push_warning(current_thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                 "This is an example warning to show we can push a "
+                 "warning from a worker thread to its manager ");
+  });
 #ifdef ENABLED_DEBUG_SYNC
   /*
     we can't sync on the managers or our THD, spin the whole thing about
@@ -222,25 +257,108 @@ static void *parallel_worker_thread_func(void *arg)
   }
   mysql_mutex_unlock(&worker->thd->LOCK_thd_kill);
 
-  if (worker->parallel_scan_job)
-    push_warning(current_thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
-                 "This is an example warning to show we can push a "
-                 "warning from a worker thread to its manager ");
-  else
-    my_error(ER_ARGUMENT_OUT_OF_RANGE, MYF(0), "worker_busted_function()");
+  {
+    /*
+      Scan the first non-const join table into this worker's tmp table.
+      Each worker scans its own private copy of that table (worker->scan_table,
+      opened with in_use == this worker's thd) so the workers scan truly
+      concurrently -- no shared-scan lock is needed. The tmp table is built in
+      the source table's column format (see create_postjoin_aggr_table), so we
+      copy field by field with field_conv rather than assuming identical record
+      layouts.
 
+      The worker only reproduces the source scan; it does not apply WHERE/JOIN
+      conditions or run the rest of the join. The manager reads these rows back
+      and drives the join itself (see join_parallel_workers).
+
+      Partitioning of the scan across workers is not done yet: with N workers
+      each scans the whole table, so the manager sees N copies of the row set.
+      A correct result therefore needs parallel_worker_threads=1 for now.
+    */
+    TABLE *src= worker->scan_table;
+    TABLE *dst= worker->parallel_scan_job;
+    const uint nfields= src->s->fields;
+
+    // read every column of the source row into record[0]
+    src->use_all_columns();
+    // we write every column of the tmp row
+    dst->use_all_columns();
+
+    // for the duration of our write, we own the destination tmp table
+    dst->in_use= worker->thd;
+
+    /*
+      Our handle bypassed lock_tables(), so take the engine-level read lock
+      ourselves; InnoDB needs this to register the table with its trx before
+      a scan. Paired with the F_UNLCK below.
+    */
+    int err= src->file->ha_external_lock(worker->thd, F_RDLCK);
+    if (!err)
+    {
+      src->file->ha_index_or_rnd_end();    // in case a prior scan was open
+      err= src->file->ha_rnd_init_with_error(1);
+      if (!err)
+      {
+        src->file->info(HA_STATUS_VARIABLE);
+        dst->file->ha_start_bulk_insert(src->file->stats.records);
+
+        while (!(err= src->file->ha_rnd_next(src->record[0])))
+        {
+          for (uint k= 0; k < nfields; k++)
+            copy_field_with_null(dst->field[k], src->field[k]);
+          if ((err= dst->file->ha_write_tmp_row(dst->record[0])))
+            break;
+        }
+        if (err == HA_ERR_END_OF_FILE)
+          err= 0;
+
+        int end_err= dst->file->ha_end_bulk_insert();
+        src->file->ha_rnd_end();
+        if (!err)
+          err= end_err;
+      }
+      src->file->ha_external_lock(worker->thd, F_UNLCK);
+    }
+
+    /*
+      End the worker's read transaction now, while we are still on the worker
+      thread. destroy_background_thd() -> THD::cleanup() rolls the transaction
+      back and asserts (trans_check) that the statement transaction is already
+      empty, so we must close it out here. We commit rather than roll back:
+      the per-worker tmp table is non-transactional, and a rollback would
+      raise a "some non-transactional changed tables couldn't be rolled back"
+      warning that our error handler would forward to the manager. Any commit
+      failure is captured by the installed PWT_error_handler.
+    */
+    trans_commit_stmt(worker->thd);
+    trans_commit(worker->thd);
+
+    /*
+      tmp table was created in the manager thread, it needs to be
+      cleaned up there too for accounting purposes
+    */
+    dst->in_use= worker->manager->thd;
+
+    if (err)
+    {
+      dst->file->print_error(err, MYF(0));
+      goto worker_thread_exit;
+    }
+  }
   // signal manager there is something in the queue,
   mysql_mutex_lock(&worker->manager->LOCK_pwt_manager);
   mysql_cond_signal(&worker->manager->COND_pwt_new_message);
   mysql_mutex_unlock(&worker->manager->LOCK_pwt_manager);
 
-  abs_timeout.tv_sec= time(0)+5;
+#ifdef PARALLEL_WORKER_THREAD_DELAY_WORKER
+  abs_timeout.tv_sec= time(0)+1;
   mysql_mutex_lock(&worker->LOCK_worker);
   worker->thd->ENTER_COND(&worker->COND_worker, &worker->LOCK_worker,
                           &stage_sending_data, &old_stage);
   mysql_cond_timedwait(&worker->COND_worker, &worker->LOCK_worker,
                        &abs_timeout);
   worker->thd->EXIT_COND(&old_stage);
+#endif
 
   mysql_mutex_lock(&worker->thd->LOCK_thd_kill);
   if (worker->thd->killed)
@@ -270,6 +388,20 @@ worker_thread_exit:
   THD *thd= worker->thd;
   worker->thd= nullptr;
   mysql_mutex_unlock(&worker->LOCK_worker);
+
+  /*
+    Close our private source table while we are still attached to our THD
+    (current_thd == thd) and, crucially, before destroy_background_thd()
+    tears down the THD's transaction: the engine handle's close frees state
+    that references that transaction (InnoDB's prebuilt). The manager never
+    touches a started worker's scan_table, so no lock is needed here.
+  */
+  if (worker->scan_table)
+  {
+    closefrm(worker->scan_table);
+    my_free(worker->scan_table);
+    worker->scan_table= nullptr;
+  }
 
   // signal manager again to wake up and end this thread
   mysql_mutex_lock(&worker->manager->LOCK_pwt_manager);
@@ -349,13 +481,25 @@ void pwt_management::free_queue()
     Called from the management thread for applicable queries at the top level.
 */
 
-bool pwt_management::init_parallel_workers(THD *thd)
+bool pwt_management::init_parallel_workers(THD *thd, JOIN *join)
 {
   bool result= false;
   uint i= 0;
 
   if (const uint n= thd->variables.parallel_worker_threads)
   {
+    this->join= join;
+    this->thd= thd;
+    JOIN_TAB *tab= join->parallel_scan_join_tab;
+    if (!tab)   // nothing to do
+    {
+      nworkers= 0;
+      return false;
+    }
+
+    if (n != tab->parallel_tmp_tables.elements())
+      return true;
+
     workers= (pwt_worker *) my_malloc(key_memory_pwt_workers,
                                       n * sizeof(pwt_worker),
                                       MYF(MY_WME | MY_ZEROFILL));
@@ -369,6 +513,7 @@ bool pwt_management::init_parallel_workers(THD *thd)
     mysql_mutex_init(key_mutex_pwt_LOCK_thread, &LOCK_pwt_thread,
                      MY_MUTEX_INIT_SLOW);
     mysql_cond_init(key_COND_pwt_new_message, &COND_pwt_new_message, NULL);
+
     for (i= 0; i < n; i++)
     {
       workers[i].thd= create_background_thd();
@@ -421,8 +566,45 @@ bool pwt_management::init_parallel_workers(THD *thd)
       workers[i].thd->pwt_worker_info= workers+i;
       workers[i].finished= workers[i].joined= false;
       workers[i].killed= NOT_KILLED;
-      if ((i+1)%10)        // determines error or warning in a deterministic way
-        workers[i].parallel_scan_job= (void*)0x1;
+      workers[i].parallel_scan_job= tab->parallel_tmp_tables.at(i);
+
+      /*
+        Give this worker its own TABLE+handler for the manager's first
+        non-const source table, opened from the shared TABLE_SHARE.
+
+        open_table_from_share() runs here on the manager thread, so the open
+        must happen with in_use == current_thd: handler::ha_thd() asserts
+        table->in_use == current_thd, and ha_innobase::open() calls it. So we
+        open under the manager's thd, then repoint in_use at the worker.
+
+        That is enough for engines that cache the THD: InnoDB sets m_user_thd
+        lazily on the first operation (update_thd()), not at open time, so it
+        binds to the worker when the worker scans on its own thread. Each
+        worker thus gets a private handler and they scan concurrently without
+        a shared-scan lock.
+      */
+      {
+        TABLE *src= (join->join_tab + join->const_tables)->table;
+        TABLE *st= (TABLE*) my_malloc(key_memory_TABLE, sizeof(TABLE),
+                                      MYF(MY_WME | MY_ZEROFILL));
+        if (!st)
+        {
+          result= true;
+          goto cleanup_db_string;
+        }
+        if (open_table_from_share(thd, src->s, &src->s->table_name,
+                                  HA_OPEN_KEYFILE | HA_TRY_READ_ONLY,
+                                  EXTRA_RECORD, thd->open_options, st,
+                                  false, nullptr))
+        {
+          my_free(st);
+          result= true;
+          goto cleanup_db_string;
+        }
+        st->in_use= workers[i].thd;
+        workers[i].scan_table= st;
+      }
+
       server_threads.insert(workers[i].thd);  // +information_schema.processlist
 
       if (mysql_thread_create(key_thread_pwt, &workers[i].pthread, nullptr,
@@ -440,6 +622,18 @@ bool pwt_management::init_parallel_workers(THD *thd)
 
 cleanup_thread_create:
   server_threads.erase(workers[i].thd);
+  /*
+    The worker thread never started, so close the source table we opened for
+    it here. Safe from the manager thread: nothing scanned through it, so the
+    engine handle holds no transaction state (InnoDB's close just frees the
+    prebuilt). Started workers close their own scan_table on exit.
+  */
+  if (workers[i].scan_table)
+  {
+    closefrm(workers[i].scan_table);
+    my_free(workers[i].scan_table);
+    workers[i].scan_table= nullptr;
+  }
 
 cleanup_db_string:
   /*
@@ -488,6 +682,70 @@ void pwt_init_psi_keys(void)
 #endif
 
 
+/*
+  Pluggable read functions that feed the first join_tab from the merged
+  worker tmp table (join->parallel_scan_source) instead of scanning the real
+  first table. Each tmp row is copied field-by-field into the real table's
+  record[0] so the manager's nested-loop join evaluates exactly as if it had
+  scanned the table itself. parallel_scan_read_first opens the scan and reads
+  the first row; parallel_scan_read_next reads each subsequent row.
+*/
+static int parallel_scan_read_next(READ_RECORD *info)
+{
+  TABLE *dst= info->table;                       // real first table
+  TABLE *src= dst->reginfo.join_tab->join->parallel_scan_source;
+  int err= src->file->ha_rnd_next(src->record[0]);
+  if (err)
+  {
+    if (err == HA_ERR_END_OF_FILE)
+      src->file->ha_rnd_end();
+    return report_error(src, err);               // maps EOF -> -1
+  }
+  for (uint k= 0; k < dst->s->fields; k++)
+    copy_field_with_null(dst->field[k], src->field[k]);
+  return 0;
+}
+
+
+static int parallel_scan_read_first(JOIN_TAB *tab)
+{
+  TABLE *src= tab->join->parallel_scan_source;
+  src->use_all_columns();
+  src->file->ha_index_or_rnd_end();              // in case a scan was open
+  if (src->file->ha_rnd_init_with_error(1))
+    return -1;
+  tab->table->status= 0;
+  tab->read_record.table= tab->table;
+  tab->read_record.read_record_func= parallel_scan_read_next;
+  return parallel_scan_read_next(&tab->read_record);
+}
+
+
+// Append all rows from src into dst. Returns 0 on success, error code otherwise.
+static int append_tmp_table(TABLE *dst, TABLE *src)
+{
+  int err;
+
+  src->file->ha_index_or_rnd_end();                       // in case a scan is open
+  if ((err= src->file->ha_rnd_init_with_error(1)))
+    return err;
+
+  src->file->info(HA_STATUS_VARIABLE);                    // populate stats.records
+  dst->file->ha_start_bulk_insert(src->file->stats.records);
+
+  while (!(err= src->file->ha_rnd_next(dst->record[0])))  // read into dst's buffer
+  {
+    if ((err= dst->file->ha_write_tmp_row(dst->record[0])))
+      break;
+  }
+  if (err == HA_ERR_END_OF_FILE)
+    err= 0;
+
+  int end_err= dst->file->ha_end_bulk_insert();
+  src->file->ha_rnd_end();
+  return err ? err : end_err;
+}
+
 /**
   @brief
     Process data {errors, warnings, data, signals} from the workers.
@@ -497,13 +755,14 @@ void pwt_init_psi_keys(void)
     versa).
 */
 
-void pwt_management::join_parallel_workers(THD *thd)
+void pwt_management::join_parallel_workers(THD *thd, JOIN *join)
 {
   bool all_done= false, workers_killed= false;
   PSI_stage_info old_stage;
   struct timespec wait_max;
   wait_max.tv_nsec= 0;
   int killed_from= -1;
+  JOIN_TAB *tab= join->join_tab+join->exec_join_tab_cnt();
 
   while (!all_done)
   {
@@ -606,6 +865,26 @@ void pwt_management::join_parallel_workers(THD *thd)
                             "Parallel worker diagnostics were dropped due "
                             "to memory allocation failure");
     }
+  }
+  if (nworkers)
+  {
+    /*
+      Each worker filled its own tmp table with the first table's rows. Merge
+      them all into the first tmp (they share the same source-table format)
+      and point the join at it. The manager then reads the first join_tab from
+      this merged tmp instead of scanning the real first table, and drives the
+      rest of the join itself. (Until the scan is partitioned across workers,
+      this holds N copies of the row set; use parallel_worker_threads=1 for a
+      correct result.)
+    */
+    for (uint i= 1; i < nworkers; i++)
+      append_tmp_table(tab->parallel_tmp_tables.at(0),
+                       tab->parallel_tmp_tables.at(i));
+    join->parallel_scan_source= tab->parallel_tmp_tables.at(0);
+
+    JOIN_TAB *first= join->join_tab + join->const_tables;
+    first->table->reginfo.join_tab= first;
+    first->read_first_record= parallel_scan_read_first;
   }
 
   if (nworkers)

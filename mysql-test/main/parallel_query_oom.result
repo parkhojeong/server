@@ -11,9 +11,13 @@ set session parallel_worker_threads=1;
 # DBUG injection forces both into the OOM branch, so neither the original
 # warning nor the original error reaches the user. We expect just the
 # manager-surfaced ER_OUTOFMEMORY warning.
-select count(*) from seq_1_to_2;
-count(*)
+select SQL_BUFFER_RESULT * from seq_1_to_2;
+seq
+12345
+1
 2
+Warnings:
+Warning	1037	Parallel worker diagnostics were dropped due to memory allocation failure
 show warnings;
 Level	Code	Message
 Warning	1037	Parallel worker diagnostics were dropped due to memory allocation failure

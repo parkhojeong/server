@@ -76,7 +76,17 @@ public:
   bool            joined;
   bool            finished;
   killed_state    killed;
-  void            *parallel_scan_job;
+  TABLE           *parallel_scan_job;
+  /*
+    Per-worker copy of the manager's first non-const source table, opened
+    from the same TABLE_SHARE with in_use == this worker's thd. Gives the
+    worker a private handler so it can scan concurrently with the other
+    workers and the manager. Engines like InnoDB cache the THD pointer
+    (m_user_thd) at open time, so a shared handler with a swapped in_use is
+    not enough; each worker needs its own. Opened in init_parallel_workers,
+    closed in the worker thread before its THD is destroyed.
+  */
+  TABLE           *scan_table;
 };
 
 
@@ -93,6 +103,7 @@ public:
   mysql_mutex_t     LOCK_pwt_manager;
   mysql_mutex_t     LOCK_pwt_thread;
   THD               *thd;
+  JOIN              *join;
   /*
     Set under LOCK_pwt_thread when a worker fails to allocate a queued event.
     The manager surfaces a single ER_OUTOFMEMORY warning so the user sees
@@ -107,10 +118,10 @@ public:
   ~pwt_management()
   {
     if (workers)
-      join_parallel_workers(current_thd);
+      join_parallel_workers(current_thd, join);
   }
-  bool init_parallel_workers(THD *thd);
-  void join_parallel_workers(THD *thd);
+  bool init_parallel_workers(THD *thd, JOIN *join);
+  void join_parallel_workers(THD *thd, JOIN *join);
   void free_queue();
 };
 

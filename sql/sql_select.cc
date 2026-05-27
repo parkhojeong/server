@@ -525,6 +525,8 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   spl_opt_info= 0;
   need_tmp= 0;
   hidden_group_fields= 0; /*safety*/
+  parallel_scan_join_tab= nullptr;
+  parallel_scan_source= nullptr;
   error= 0;
   select= 0;
   return_tab= 0;
@@ -4407,6 +4409,62 @@ JOIN::create_postjoin_aggr_table(JOIN_TAB *tab, List<Item> *table_fields,
   if (tmp_table_keep_current_rowid)
     add_fields_for_current_rowid(tab, table_fields);
   tab->tmp_table_param->skip_create_table= true;
+  /*
+    Per-worker temporary tables for parallel scan of the first non-const join
+    table. Each worker scans that table into its own tmp (currently the whole
+    table; eventually a partition of it); the manager later reads those rows
+    back into the first join_tab and drives the rest of the join itself.
+
+    These tmp tables are therefore built in the *source table's* format -- one
+    column per field of the first table -- not in the result-projection format
+    of this post-join aggregation table. Only meaningful when that first table
+    is read by a full table scan (JT_ALL).
+  */
+  if (!parallel_scan_join_tab &&
+      thd->variables.parallel_worker_threads &&
+      top_join_tab_count > const_tables &&
+      (join_tab + const_tables)->type == JT_ALL)
+  {
+    const uint n= thd->variables.parallel_worker_threads;
+    TABLE *src= (join_tab + const_tables)->table;
+
+    List<Item> scan_fields;
+    for (Field **f= src->field; *f; f++)
+    {
+      Item *item= new (thd->mem_root) Item_field(thd, *f);
+      if (!item || scan_fields.push_back(item, thd->mem_root))
+        DBUG_RETURN(true);
+    }
+
+    TMP_TABLE_PARAM *sparam= new (thd->mem_root) TMP_TABLE_PARAM;
+    if (!sparam)
+      DBUG_RETURN(true);
+    sparam->init();
+    count_field_types(select_lex, sparam, scan_fields, false);
+    sparam->skip_create_table= true;
+
+    tab->parallel_tmp_tables.init(PSI_INSTRUMENT_MEM);
+    for (uint i= 0; i < n; i++)
+    {
+      TABLE* tmp_table= create_tmp_table(thd, sparam, scan_fields,
+                                         nullptr, false, false,
+                                         select_options, HA_POS_ERROR,
+                                         &empty_clex_str, true, false);
+      if (!tmp_table)
+        DBUG_RETURN(true);
+      tmp_table->reginfo.join_tab= tab;
+      tab->parallel_tmp_tables.append(tmp_table);
+      // instantiate this now so the parallel workers can write to it
+      if (instantiate_tmp_table(tmp_table, sparam->keyinfo,
+                                sparam->start_recinfo,
+                                &sparam->recinfo,
+                                select_options,
+                                true /*cross_thread*/))
+          return true;
+      (void) tmp_table->file->extra(HA_EXTRA_WRITE_CACHE);
+    }
+    parallel_scan_join_tab= tab;
+  }
   TABLE* table= create_tmp_table(thd, tab->tmp_table_param, *table_fields,
                                  table_group, distinct,
                                  save_sum_fields, select_options,
@@ -4414,6 +4472,12 @@ JOIN::create_postjoin_aggr_table(JOIN_TAB *tab, List<Item> *table_fields,
                                  &empty_clex_str, true, keep_row_order);
   if (!table)
     DBUG_RETURN(true);
+  // instantiate this now so the parallel worker manager can write to it
+  if (instantiate_tmp_table(table, tab->tmp_table_param->keyinfo,
+                                tab->tmp_table_param->start_recinfo,
+                                &tab->tmp_table_param->recinfo,
+                                select_options))
+          return true;
   tmp_table_param.using_outer_summary_function=
     tab->tmp_table_param->using_outer_summary_function;
   tab->join= this;
@@ -4918,12 +4982,22 @@ int JOIN::exec()
       !parallel_work_manager)
   {
     if (!(parallel_work_manager= new (thd->mem_root) pwt_management) ||
-          parallel_work_manager->init_parallel_workers(thd))
+          parallel_work_manager->init_parallel_workers(thd, this))
     {
       my_error(ER_INTERNAL_ERROR, MYF(0),
                "Failed to initialize parallel work mgr");
       return 1;
     }
+  }
+
+  // TEMPORARY-PARALLEL-WORK-TEST:
+  if (parallel_work_manager)
+  {
+    // Finish work and delete the manager
+    if (parallel_work_manager->workers)
+      parallel_work_manager->join_parallel_workers(thd, this);
+    delete parallel_work_manager;
+    parallel_work_manager= NULL;
   }
 
   ANALYZE_START_TRACKING(thd, &explain->time_tracker);
@@ -17333,16 +17407,6 @@ void JOIN::cleanup(bool full)
   if (full)
     have_query_plan= QEP_DELETED;
 
-  // TEMPORARY-PARALLEL-WORK-TEST:
-  if (parallel_work_manager)
-  {
-    // Finish work and delete the manager
-    if (parallel_work_manager->workers)
-      parallel_work_manager->join_parallel_workers(thd);
-    delete parallel_work_manager;
-    parallel_work_manager= NULL;
-  }
-
   if (original_join_tab)
   {
     /* Free the original optimized join created for the group_by_handler */
@@ -17387,6 +17451,12 @@ void JOIN::cleanup(bool full)
           {
             free_tmp_table(thd, curr_tab->table);
             curr_tab->table= NULL;
+            while (curr_tab->parallel_tmp_tables.elements())
+            {
+              TABLE *tmp_table= curr_tab->parallel_tmp_tables.pop();
+              free_tmp_table(thd, tmp_table);
+            }
+            curr_tab->parallel_tmp_tables.free_memory();
             delete curr_tab->tmp_table_param;
             curr_tab->tmp_table_param= NULL;
             curr_tab->aggr= NULL;
@@ -23337,12 +23407,13 @@ bool Virtual_tmp_table::check_assignability_from(const TABLE &table,
 }
 
 
-bool open_tmp_table(TABLE *table)
+bool open_tmp_table(TABLE *table, bool cross_thread)
 {
   int error;
   if (unlikely((error= table->file->ha_open(table, table->s->path.str, O_RDWR,
                                             HA_OPEN_TMP_TABLE |
-                                            HA_OPEN_INTERNAL_TABLE |
+                                            (cross_thread? 0 :
+                                                       HA_OPEN_INTERNAL_TABLE) |
                                             HA_OPEN_SIZE_TRACKING))))
   {
     table->file->print_error(error, MYF(0)); /* purecov: inspected */
@@ -24349,7 +24420,8 @@ do_select(JOIN *join, Procedure *procedure)
 bool instantiate_tmp_table(TABLE *table, KEY *keyinfo, 
                            TMP_ENGINE_COLUMNDEF *start_recinfo,
                            TMP_ENGINE_COLUMNDEF **recinfo,
-                           ulonglong options)
+                           ulonglong options,
+                           bool cross_thread)
 {
   DBUG_ASSERT(table->s->keys == 0 || table->key_info == keyinfo);
   DBUG_ASSERT(table->s->keys <= 1);
@@ -24367,7 +24439,7 @@ bool instantiate_tmp_table(TABLE *table, KEY *keyinfo,
     empty_record(table);
     table->status= STATUS_NO_RECORD;
   }
-  if (open_tmp_table(table))
+  if (open_tmp_table(table, cross_thread))
     return TRUE;
 
   return FALSE;

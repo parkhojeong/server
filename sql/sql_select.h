@@ -253,6 +253,7 @@ class SplM_opt_info;
 
 typedef struct st_join_table {
   TABLE		*table;
+  Dynamic_array<TABLE*>  parallel_tmp_tables;
   TABLE_LIST    *tab_list;
   KEYUSE	*keyuse;       /**< pointer to first used key */
   KEY           *hj_key;       /**< descriptor of the used best hash join key
@@ -1617,6 +1618,13 @@ public:
 
   bool need_tmp; 
   bool hidden_group_fields;
+  JOIN_TAB *parallel_scan_join_tab;
+  /*
+    Merged per-worker tmp table holding the first non-const table's rows that
+    the parallel workers scanned. The manager reads back from this instead of
+    scanning the first table itself (see join_parallel_workers).
+  */
+  TABLE *parallel_scan_source;
   /* TRUE if there was full cleanup of the JOIN */
   bool cleaned;
   DYNAMIC_ARRAY keyuse;
@@ -2693,8 +2701,9 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
 bool instantiate_tmp_table(TABLE *table, KEY *keyinfo, 
                            TMP_ENGINE_COLUMNDEF *start_recinfo,
                            TMP_ENGINE_COLUMNDEF **recinfo,
-                           ulonglong options);
-bool open_tmp_table(TABLE *table);
+                           ulonglong options,
+                           bool cross_thread= false);
+bool open_tmp_table(TABLE *table, bool cross_thread= false);
 void fix_list_after_tbl_changes(SELECT_LEX *new_parent, List<TABLE_LIST> *tlist);
 void optimize_keyuse(JOIN *join, DYNAMIC_ARRAY *keyuse_array);
 bool sort_and_filter_keyuse(JOIN *join, DYNAMIC_ARRAY *keyuse,
