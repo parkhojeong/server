@@ -72,7 +72,7 @@ public:
     /* use table->record[0] */
     record_table_row(tbl, 0);
   }
-
+  void record_count_agg(TABLE *tbl, longlong count);
   bool has_records();
   table_context_for_store *search(uchar *tbl_name, size_t tbl_name_len);
 
@@ -146,6 +146,7 @@ public:
   bool infuse_records_in_range(const TABLE *tbl, const KEY_PART_INFO *key_part,
                                uint keynr, const key_range *min_range,
                                const key_range *max_range, ha_rows *records);
+  bool infuse_count_agg(const TABLE *tbl, longlong *count);
 
 private:
   bool infuse_table_rows(const TABLE *tbl, ha_rows *rows);

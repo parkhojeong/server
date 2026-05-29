@@ -374,8 +374,28 @@ int opt_sum_query(THD *thd,
             }
             is_exact_count= 1;                  // count is now exact
           }
-          ((Item_sum_count*) item)->make_const((longlong) count);
+          Item_sum_count *cnt_item= static_cast<Item_sum_count *>(item);
+          cnt_item->make_const((longlong) count);
           recalc_const_item= 1;
+          Item *expr= item_sum->get_arg(0);
+          if (expr && ((expr->used_tables() & OUTER_REF_TABLE_BIT) == 0) &&
+              expr->real_item()->type() == Item::FIELD_ITEM)
+          {
+            Item_field *item_field= (Item_field *) (expr->real_item());
+            TABLE *table= item_field->field->table;
+            if (Optimizer_context_replay *replay= thd->opt_ctx_replay)
+            {
+              longlong tmp_count;
+              if (!replay->infuse_count_agg(table, &tmp_count))
+              {
+                count= tmp_count;
+              }
+            }
+            if (Optimizer_context_recorder *rec= thd->opt_ctx_recorder)
+            {
+              rec->record_count_agg(table, count);
+            }
+          }
         }
         else
           const_result= 0;

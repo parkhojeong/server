@@ -25,3 +25,9 @@ select *from json_table(
                       num_rows int path '$.num_rows',
                       max_index_blocks int path '$.max_index_blocks',
                       max_row_blocks int path '$.max_row_blocks')) as jt;
+set @table_contexts=
+    (select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+    @table_contexts,
+    '$[*][*]' columns(table_name text path '$.name',
+                      count_agg int path '$.count_agg')) as jt;

@@ -73,7 +73,8 @@ using namespace json_reader;
             {
               ...
             }, ...,
-          ]
+          ],
+          count_agg: n //optional
         }, ...
       ]
     }
@@ -152,6 +153,7 @@ public:
   List<cost_index_read_call_record> irc_list;
   List<records_in_range_call_record> rir_list;
   List<char> const_tbl_ins_stmt_list;
+  longlong count_agg= -1;
 };
 
 namespace Show
@@ -191,6 +193,8 @@ static bool parse_range_cost_estimate(MEM_ROOT*, json_engine_t *je,
 static int parse_records_in_range_context(MEM_ROOT *mem_root, json_engine_t *je,
                                           String *err_buf,
                                           records_in_range_call_record *rir_ctx);
+// static int parse_count_agg_context(MEM_ROOT *mem_root, json_engine_t *je,
+//                                    String *err_buf, count_agg *out);
 
 static char *strdup_root(MEM_ROOT *root, const String *str)
 {
@@ -308,16 +312,10 @@ void dump_records_in_range_calls(List<records_in_range_call_record> *rir_list,
   }
 }
 
-static
-void dump_recorded_table_calls(THD *thd, uchar *tbl_name, size_t tbl_name_len,
-                               Json_writer *ctx_writer)
+static void dump_recorded_table_calls(THD *thd,
+                                      table_context_for_store *table_context,
+                                      Json_writer *ctx_writer)
 {
-  table_context_for_store *table_context=
-      thd->opt_ctx_recorder->search(tbl_name, tbl_name_len);
-
-  if (!table_context)
-    return;
-
   dump_mrr_info_calls(&table_context->mrr_list, ctx_writer);
   dump_index_read_calls(&table_context->irc_list, ctx_writer);
   dump_records_in_range_calls(&table_context->rir_list, ctx_writer);
@@ -359,7 +357,14 @@ static void dump_table_stats(THD *thd, TABLE_LIST *tbl, uchar *tbl_name,
     rpk_wrapper.end();
   }
   indexes_wrapper.end();
-  dump_recorded_table_calls(thd, tbl_name, tbl_name_len, ctx_writer);
+  table_context_for_store *table_context=
+      thd->opt_ctx_recorder->search(tbl_name, tbl_name_len);
+  if (table_context)
+  {
+    dump_recorded_table_calls(thd, table_context, ctx_writer);
+    if (table_context->count_agg != -1)
+      ctx_wrapper.add("count_agg", table_context->count_agg);
+  }
 }
 
 static void create_view_def(THD *thd, TABLE_LIST *table, String *name,
@@ -840,6 +845,22 @@ Optimizer_context_recorder::~Optimizer_context_recorder()
   my_hash_free(&tbl_ctx_hash);
 }
 
+void Optimizer_context_recorder::record_count_agg(TABLE *tbl, longlong count)
+{
+  String tbl_name;
+  append_full_table_name(tbl->pos_in_table_list, &tbl_name);
+  if (search((uchar *) tbl_name.c_ptr_safe(), tbl_name.length()))
+    return; // dupicate entry
+
+  table_context_for_store *table_ctx=
+      get_table_context(tbl->pos_in_table_list);
+
+  if (unlikely(!table_ctx))
+    return; // OOM
+
+  table_ctx->count_agg= count;
+}
+
 bool Optimizer_context_recorder::has_records()
 {
   return tbl_ctx_hash.records > 0;
@@ -1050,6 +1071,7 @@ public:
   List<Multi_range_read_const_call_record> ranges_list;
   List<cost_index_read_call_record> irc_list;
   List<records_in_range_call_record> rir_list;
+  longlong count_agg= -1;
 };
 
 /*
@@ -1257,7 +1279,8 @@ static int parse_table_context(MEM_ROOT *mem_root, json_engine_t *je,
   Read_named_member array[]= {
       {"name", Read_string(mem_root, &table_ctx->name), false},
       {"file_stat_records",
-       Read_non_neg_integer<ha_rows, ULONGLONG_MAX>(&table_ctx->file_stat_records),
+       Read_non_neg_integer<ha_rows, ULONGLONG_MAX>(
+           &table_ctx->file_stat_records),
        false},
       {"read_cost_io", Read_double(&table_ctx->read_cost_io), false},
       {"read_cost_cpu", Read_double(&table_ctx->read_cost_cpu), false},
@@ -1276,6 +1299,9 @@ static int parse_table_context(MEM_ROOT *mem_root, json_engine_t *je,
       {"list_records_in_range",
        Read_array_into_list<records_in_range_call_record>(
            mem_root, &table_ctx->rir_list, parse_records_in_range_context),
+       true},
+      {"count_agg",
+       Read_non_neg_integer<longlong, LONGLONG_MAX>(&table_ctx->count_agg),
        true},
       {NULL, Read_double(NULL), true}};
 
@@ -1677,10 +1703,10 @@ bool Optimizer_context_replay::infuse_index_read_cost(const TABLE *tbl,
     }
   }
 
-  String warn_msg;
+  String warn_msg(256);
   warn_msg.append(tbl_name);
   warn_msg.append(STRING_WITH_LEN(" with key_number:"));
-  warn_msg.append(keynr);
+  warn_msg.q_append(keynr);
   warn_msg.append(STRING_WITH_LEN(", records:"));
   warn_msg.q_append_int64(records);
   warn_msg.append(STRING_WITH_LEN(", eq_ref:"));
@@ -1799,10 +1825,10 @@ bool Optimizer_context_replay::infuse_records_in_range(
     }
   }
 
-  String warn_msg;
+  String warn_msg(256);
   warn_msg.append(tbl_name);
   warn_msg.append(STRING_WITH_LEN(" with key_number:"));
-  warn_msg.append(keynr);
+  warn_msg.q_append(keynr);
   warn_msg.append(STRING_WITH_LEN(" with min_key:"));
   warn_msg.append(min_key);
   warn_msg.append(STRING_WITH_LEN(" with max_key:"));
@@ -1812,6 +1838,33 @@ bool Optimizer_context_replay::infuse_records_in_range(
       ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
       ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
       warn_msg.c_ptr_safe(), "list_records_in_range");
+  return true;
+}
+
+bool Optimizer_context_replay::infuse_count_agg(const TABLE *tbl,
+                                                longlong *count)
+{
+  if (!has_records() || !is_base_table(tbl->pos_in_table_list))
+    return true;
+
+  String tbl_name;
+  append_full_table_name(tbl->pos_in_table_list, &tbl_name);
+
+  table_context_for_replay *tbl_ctx= find_table_context(tbl_name.c_ptr_safe());
+  if (tbl_ctx && tbl_ctx->count_agg != -1)
+  {
+    *count= tbl_ctx->count_agg;
+    return false;
+  }
+
+  String warn_msg(256);
+  warn_msg.append(tbl_name);
+  warn_msg.append(STRING_WITH_LEN(" with count_agg: "));
+  push_warning_printf(
+      thd, Sql_condition::WARN_LEVEL_WARN,
+      ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
+      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
+      warn_msg.c_ptr_safe(), "list_contexts");
   return true;
 }
 

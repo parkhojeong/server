@@ -421,3 +421,23 @@ explain select * from t1 where b < add1(3);
 drop function add1;
 DROP TABLE t1;
 set session use_stat_tables=@saved_use_stat_tables;
+
+--echo #
+--echo # MDEV-39791: Handle count aggregate optimization for replay purpose
+--echo #
+create table t1 (a int primary key, b int not null, c varchar(10));
+insert into t1 select seq, seq%5, concat('a-', seq) from seq_1_to_10;
+
+set optimizer_record_context=1;
+
+explain
+select count(a), count(b), count(c) from t1;
+
+--source include/get_rec_idx_ranges_from_opt_ctx.inc
+
+explain
+select count(c) from t1 where b = (select count(b) from t1) or a = (select count(a) from t1);
+
+--source include/get_rec_idx_ranges_from_opt_ctx.inc
+
+drop table t1;

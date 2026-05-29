@@ -73,6 +73,14 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t1	NULL
 #
 # simple query using join of two tables
 #
@@ -121,6 +129,15 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t2	NULL
+db1.t1	NULL
 #
 # negative test
 # simple query using join of two tables
@@ -161,6 +178,13 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
 set optimizer_record_context=ON;
 #
 # there should be no duplicate information
@@ -215,6 +239,15 @@ t1_idx_a	["(5) <= (a) <= (5)"]	1	1	1
 t1_idx_ab	["(5) <= (a) <= (5)"]	1	1	1
 t1_idx_a	["(5) <= (a) <= (5)"]	1	1	1
 t1_idx_ab	["(5) <= (a) <= (5)"]	1	1	1
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t2	NULL
+db1.t1	NULL
 #
 # test for update
 #
@@ -258,6 +291,14 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t1	NULL
 #
 # test for insert as select
 #
@@ -304,6 +345,15 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t2	NULL
+db1.t1	NULL
 analyze table t1 persistent for all;
 Table	Op	Msg_type	Msg_text
 db1.t1	analyze	status	Engine-independent statistics collected
@@ -359,6 +409,14 @@ index_name	ranges	num_rows	max_index_blocks	max_row_blocks
 t1_idx_a	["(1) <= (a) <= (5)"]	35	1	1
 t1_idx_ab	["(1) <= (a) <= (5)"]	35	1	1
 t1_idx_b	["(6) <= (b) <= (10)"]	1	1	1
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t1	NULL
 #
 # simple query with or condition on the same column
 #
@@ -412,6 +470,14 @@ t1_idx_ab	[
                 "(1) <= (a) <= (5)",
                 "(6) <= (a) <= (10)"
             ]	36	2	1
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t1	NULL
 #
 # negative test on the simple query with or condition on 2 columns
 #
@@ -450,6 +516,13 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
 set optimizer_record_context=ON;
 #
 # simple query with or condition on 2 columns
@@ -500,6 +573,14 @@ index_name	ranges	num_rows	max_index_blocks	max_row_blocks
 t1_idx_a	["(1) <= (a) <= (5)"]	35	1	1
 t1_idx_ab	["(1) <= (a) <= (5)"]	35	1	1
 t1_idx_b	["(6) <= (b) <= (10)"]	1	1	1
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+db1.t1	NULL
 drop view view1;
 drop table t1;
 drop table t2;
@@ -900,6 +981,115 @@ num_rows int path '$.num_rows',
 max_index_blocks int path '$.max_index_blocks',
 max_row_blocks int path '$.max_row_blocks')) as jt;
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+test.t1	NULL
 drop function add1;
 DROP TABLE t1;
 set session use_stat_tables=@saved_use_stat_tables;
+#
+# MDEV-39791: Handle count aggregate optimization for replay purpose
+#
+create table t1 (a int primary key, b int not null, c varchar(10));
+insert into t1 select seq, seq%5, concat('a-', seq) from seq_1_to_10;
+set optimizer_record_context=1;
+explain
+select count(a), count(b), count(c) from t1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	10	
+set @opt_context=
+(select REGEXP_SUBSTR(
+context,
+'(?<=set @opt_context=\')([\n\r].*)*(?=\'\;#opt_context_ends)')
+from information_schema.optimizer_context);
+set @records=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.file_stat_records')));
+select *from json_table(@records,
+'$[*]' columns(file_stat_records text path '$')) as jt;
+file_stat_records
+10
+set @file_stat_records=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.file_stat_records')));
+select *from json_table(@file_stat_records,
+'$[*]' columns(file_stat_records text path '$')) as jt;
+file_stat_records
+10
+set @indexes=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.indexes')));
+select *from json_table(
+@indexes, '$[*][*]' columns(index_name text path '$.index_name',
+rec_per_key json path '$.rec_per_key')) as jt;
+index_name	rec_per_key
+PRIMARY	["1"]
+set @list_ranges=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_ranges')));
+select *from json_table(
+@list_ranges,
+'$[*][*]' columns(index_name text path '$.index_name',
+ranges json path '$.ranges',
+num_rows int path '$.num_rows',
+max_index_blocks int path '$.max_index_blocks',
+max_row_blocks int path '$.max_row_blocks')) as jt;
+index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+test.t1	10
+explain
+select count(c) from t1 where b = (select count(b) from t1) or a = (select count(a) from t1);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	t1	ALL	PRIMARY	NULL	NULL	NULL	10	Using where
+3	SUBQUERY	NULL	NULL	NULL	NULL	NULL	NULL	NULL	Select tables optimized away
+2	SUBQUERY	NULL	NULL	NULL	NULL	NULL	NULL	NULL	Select tables optimized away
+set @opt_context=
+(select REGEXP_SUBSTR(
+context,
+'(?<=set @opt_context=\')([\n\r].*)*(?=\'\;#opt_context_ends)')
+from information_schema.optimizer_context);
+set @records=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.file_stat_records')));
+select *from json_table(@records,
+'$[*]' columns(file_stat_records text path '$')) as jt;
+file_stat_records
+10
+set @file_stat_records=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.file_stat_records')));
+select *from json_table(@file_stat_records,
+'$[*]' columns(file_stat_records text path '$')) as jt;
+file_stat_records
+10
+set @indexes=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.indexes')));
+select *from json_table(
+@indexes, '$[*][*]' columns(index_name text path '$.index_name',
+rec_per_key json path '$.rec_per_key')) as jt;
+index_name	rec_per_key
+PRIMARY	["1"]
+set @list_ranges=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_ranges')));
+select *from json_table(
+@list_ranges,
+'$[*][*]' columns(index_name text path '$.index_name',
+ranges json path '$.ranges',
+num_rows int path '$.num_rows',
+max_index_blocks int path '$.max_index_blocks',
+max_row_blocks int path '$.max_row_blocks')) as jt;
+index_name	ranges	num_rows	max_index_blocks	max_row_blocks
+set @table_contexts=
+(select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.list_contexts')));
+select *from json_table(
+@table_contexts,
+'$[*][*]' columns(table_name text path '$.name',
+count_agg int path '$.count_agg')) as jt;
+table_name	count_agg
+test.t1	10
+drop table t1;

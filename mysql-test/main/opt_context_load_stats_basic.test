@@ -226,9 +226,6 @@ select * from t1 where a > 10;
 set @opt_context=json_remove(@saved_opt_context_1, '$.list_contexts[0].file_stat_records');
 select * from t1 where a > 10;
 
-set @opt_context=json_remove(@saved_opt_context_1, '$.list_contexts[0].file_stat_records');
-select * from t1 where a > 10;
-
 set @opt_context=json_remove(@saved_opt_context_1, '$.list_contexts[0].indexes[0].index_name');
 select * from t1 where a > 10;
 
@@ -299,6 +296,31 @@ select * from t1 where a > 10;
 
 set @opt_context=json_remove(@saved_opt_context_1, '$.list_contexts[0].list_index_read_costs[0].copy_cost');
 select * from t1 where a > 10;
+
+drop table t1;
+set optimizer_replay_context="";
+
+create table t1 (a int primary key, b int not null, c varchar(10));
+insert into t1 select seq, seq%5, concat('a-', seq) from seq_1_to_10;
+
+set optimizer_record_context=1;
+
+explain
+select count(a), count(b), count(c) from t1;
+
+--source include/get_opt_context.inc
+set @saved_opt_context_1= @opt_context;
+
+set optimizer_replay_context=@opt_context_var_name;
+set @opt_context=json_remove(@saved_opt_context_1, '$.list_contexts[0].count_agg');
+explain
+select count(a) from t1;
+
+explain
+select count(b) from t1;
+
+explain
+select count(c) from t1;
 
 drop table t1;
 drop database db1;

@@ -187,6 +187,9 @@ let $opt_context_schema=
                 "copy_cost"
               ]
             }
+          },
+          "count_agg": {
+            "type": "number"
           }
         },
         "required": [
